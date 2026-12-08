@@ -145,6 +145,10 @@ void scenes::lobby::move_gui(glm::vec3 head_position, glm::vec3 new_gui_position
 scenes::lobby::lobby() :
         scene_impl<lobby>(supported_color_formats, supported_depth_formats)
 {
+	const auto & view = system.stereo_view();
+	width = view.recommendedImageRectWidth;
+	height = view.recommendedImageRectHeight;
+
 	spdlog::info("Using formats {} and {}", vk::to_string(swapchain_format), vk::to_string(depth_format));
 
 	if (composition_layer_depth_test_supported)
@@ -959,6 +963,12 @@ void scenes::lobby::render(const XrFrameState & frame_state)
 	// assert(views.size() == swapchains_lobby.size());
 	assert(views.size() == 2); // FIXME
 
+	if (not(flags & XR_VIEW_STATE_POSITION_VALID_BIT and flags & XR_VIEW_STATE_ORIENTATION_VALID_BIT))
+	{
+		spdlog::warn("Invalid view state, skip frame");
+		return;
+	}
+
 	bool hide_left_controller = false;
 	bool hide_right_controller = false;
 
@@ -975,29 +985,27 @@ void scenes::lobby::render(const XrFrameState & frame_state)
 	{
 		auto windows = imgui_ctx->windows();
 
-		auto left = left_hand->locate(world_space, frame_state.predictedDisplayTime);
+		auto left = left_hand->locate(world_space, frame_state.predictedDisplayTime).joints;
 		if (left)
 		{
-			if (left->is_input_source())
-				stick_finger_to_gui(left->joints, windows);
+			stick_finger_to_gui(*left, windows);
 			hide_left_controller = true;
 		}
 
-		auto right = right_hand->locate(world_space, frame_state.predictedDisplayTime);
+		auto right = right_hand->locate(world_space, frame_state.predictedDisplayTime).joints;
 		if (right)
 		{
-			if (right->is_input_source())
-				stick_finger_to_gui(right->joints, windows);
+			stick_finger_to_gui(*right, windows);
 			hide_right_controller = true;
 		}
 
-		hand_model::apply(world, left ? &left->joints : nullptr, right ? &right->joints : nullptr);
+		hand_model::apply(world, left ? &*left : nullptr, right ? &*right : nullptr);
 
-		if (not new_gui_position and head_position and left and left->is_input_source())
-			new_gui_position = check_recenter_gesture(xr::spaces::palm_left, left->joints, *head_position);
+		if (not new_gui_position and head_position and left)
+			new_gui_position = check_recenter_gesture(xr::spaces::palm_left, *left, *head_position);
 
-		if (not new_gui_position and head_position and right and right->is_input_source())
-			new_gui_position = check_recenter_gesture(xr::spaces::palm_right, right->joints, *head_position);
+		if (not new_gui_position and head_position and right)
+			new_gui_position = check_recenter_gesture(xr::spaces::palm_right, *right, *head_position);
 	}
 
 	if (head_position and new_gui_position)
@@ -1143,15 +1151,6 @@ void scenes::lobby::render(const XrFrameState & frame_state)
 void scenes::lobby::on_focused()
 {
 	recenter_gui = true;
-
-	auto views = system.view_configuration_views(viewconfig);
-	assert(views.size() == 2); // FIXME
-	stream_view = application::get_hmd_traits().override_view(views[0]);
-	width = views[0].recommendedImageRectWidth;
-	height = views[0].recommendedImageRectHeight;
-
-	// assert(std::ranges::all_of(views, [width](const XrViewConfigurationView & view) { return view.recommendedImageRectWidth == width; }));
-	// assert(std::ranges::all_of(views, [height](const XrViewConfigurationView & view) { return view.recommendedImageRectHeight == height; }));
 
 	auto & config = application::get_config();
 
@@ -1420,6 +1419,11 @@ void scenes::lobby::on_xr_event(const xr::event & event)
 	if (next_scene)
 		next_scene->on_xr_event(event);
 }
+void scenes::lobby::on_battery_update(battery::device device, const battery::battery_status & battery)
+{
+	if (next_scene)
+		next_scene->on_battery_update(device, battery);
+}
 
 scene::meta & scenes::lobby::get_meta_scene()
 {
@@ -1469,6 +1473,15 @@ scene::meta & scenes::lobby::get_meta_scene()
 
 	                                {"recenter_left", "/user/hand/left/input/squeeze/value"},
 	                                {"recenter_right", "/user/hand/right/input/squeeze/value"},
+	                        },
+	                },
+	                suggested_binding{
+	                        {
+	                                "/interaction_profiles/valve/frame_controller_valve",
+	                        },
+	                        {
+	                                {"left_trigger", "/user/hand/left/input/bumper/click"},
+	                                {"right_trigger", "/user/hand/right/input/bumper/click"},
 	                        },
 	                },
 	                suggested_binding{
