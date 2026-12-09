@@ -299,4 +299,9 @@ public:
 	}
 
 	void wait_idle();
+
+	// Render filled cutout boxes as back-facing polygons with OneMinusSrcAlpha blending.
+	// mvps: one view-projection matrix per box (model already included in the matrix).
+	// Used in the lobby to create transparency "holes" that show the real room through.
+	void render_cutout_pass(const std::vector<glm::mat4> & mvps, float alpha = 0.95f);
 };

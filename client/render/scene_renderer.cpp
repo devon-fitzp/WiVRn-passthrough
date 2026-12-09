@@ -1450,3 +1450,269 @@ void scene_renderer::debug_draw_box(const glm::mat4 & model, glm::vec3 min, glm:
 	debug_draw_vertices.emplace_back(v[3], color);
 	debug_draw_vertices.emplace_back(v[7], color);
 }
+
+// Render filled cutout boxes as back-facing polygons with OneMinusSrcAlpha blending
+// and depth test. Renders inline within the current render pass context.
+// stage_to_world: transforms stage-space coordinates to world-space (where the camera lives).
+// Used in the lobby to create transparency "holes" that show the real room through.
+void scene_renderer::render_cutout_pass(glm::mat4 stage_to_world, float alpha)
+{
+	if (stage_to_world == glm::mat4(1))
+		return;
+
+	per_frame_resources & resources = current_frame();
+	auto & cb = resources.cb;
+
+	auto & config = application::get_config();
+	if (config.mixed_reality_params.cutouts.empty())
+		return;
+
+	size_t count = config.mixed_reality_params.cutouts.size();
+	size_t mvp_size = sizeof(glm::mat4) * count;
+
+	// Create the cutout mesh: 8 vertices forming a unit box, with per-vertex MVP index.
+	const float half_size = 0.5f;
+	std::array<glm::vec4, 8> box_verts{
+	        glm::vec4(-half_size, -half_size, -half_size, 1), // 0: bottom-left-far
+	        glm::vec4(-half_size, -half_size, half_size, 1),  // 1: bottom-left-near
+	        glm::vec4(-half_size, half_size, -half_size, 1),  // 2: top-left-far
+	        glm::vec4(-half_size, half_size, half_size, 1),   // 3: top-left-near
+	        glm::vec4(half_size, -half_size, -half_size, 1),  // 4: bottom-right-far
+	        glm::vec4(half_size, -half_size, half_size, 1),   // 5: bottom-right-near
+	        glm::vec4(half_size, half_size, -half_size, 1),   // 6: top-right-far
+	        glm::vec4(half_size, half_size, half_size, 1),    // 7: top-right-near
+	};
+
+	// 6 faces × 2 triangles = 12 quads = 24 indices
+	std::array<uint32_t, 24> indices{
+	        // -X face (left)
+	        0, 2, 1, 1, 2, 3,
+	        // +X face (right)
+	        4, 5, 6, 6, 5, 7,
+	        // -Y face (bottom)
+	        0, 1, 4, 4, 1, 5,
+	        // +Y face (top)
+	        2, 6, 3, 3, 6, 7,
+	        // -Z face (back, far)
+	        0, 4, 2, 2, 4, 6,
+	        // +Z face (front, near)
+	        1, 3, 5, 5, 3, 7,
+	};
+
+	// Build MVP array: one per cutout box.
+	// MVP = stage_to_world * box_transform
+	std::vector<float> mvp_data(count * 16);
+	for (size_t i = 0; i < count; i++)
+	{
+		const auto & cutout = config.mixed_reality_params.cutouts[i];
+		glm::mat4 box = glm::translate(glm::mat4(1), glm::vec3(cutout.position[0], cutout.position[1], cutout.position[2])) *
+		                glm::mat4(glm::quat(cutout.orientation[0], cutout.orientation[1], cutout.orientation[2], cutout.orientation[3])) *
+		                glm::scale(glm::vec3(cutout.half_size[0], cutout.half_size[1], cutout.half_size[2]) * 2.0f);
+		// Store column-major MVP
+		glm::mat4 mvp = stage_to_world * box;
+		for (int c = 0; c < 4; c++)
+			for (int r = 0; r < 4; r++)
+				mvp_data[i * 16 + c * 4 + r] = mvp[c][r];
+	}
+
+	// MVP buffer: column-major mat4s (16 floats = 64 bytes each)
+	auto mvp_buffer = std::make_shared<buffer_allocation>(
+	        device,
+	        vk::BufferCreateInfo{
+	                .size = mvp_size,
+	                .usage = vk::BufferUsageFlagBits::eUniformBuffer,
+	        },
+	        VmaAllocationCreateInfo{
+	                .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
+	                .usage = VMA_MEMORY_USAGE_AUTO,
+	        });
+	memcpy(mvp_buffer->map(), mvp_data.data(), mvp_size);
+	mvp_buffer->unmap();
+
+	// Pipeline layout with descriptor set layout for push descriptor.
+	vk::DescriptorSetLayout desc_layout{device, vk::DescriptorSetLayoutCreateInfo{
+	                                                        .flags = vk::DescriptorSetLayoutCreateFlags{},
+	                                                        .bindingCount = 1,
+	                                                        .pBindings = &vk::DescriptorSetLayoutBinding{
+	                                                                .binding = 0,
+	                                                                .descriptorType = vk::DescriptorType::eUniformBuffer,
+	                                                                .descriptorCount = 4,
+	                                                                .stageMask = vk::ShaderStageFlagBits::eVertex,
+	                                                        }}};
+
+	auto pl = vk::raii::PipelineLayout{
+	        device,
+	        vk::PipelineLayoutCreateInfo{
+	                .flags = vk::PipelineLayoutCreateFlags{},
+	                .setLayoutCount = 1,
+	                .pSetLayouts = &desc_layout,
+	                .pushConstantRangeCount = 0,
+	                .pPushConstantRanges = nullptr,
+	        }};
+
+	// Create pipeline inline within the current render pass.
+	// The shader reads MVP from a uniform buffer.
+	const char * vert_src = R"(#version 450
+layout (location = 0) in vec4 position;
+
+layout (location = 1) in uint mvp_index;
+
+layout (location = 0) out vec4 v_color;
+
+uniform mat4 mvp_array[4];
+
+void main() {
+	v_color = vec4(1.0);
+	gl_Position = mvp_array[min(mvp_index, 3u)] * position;
+}
+)";
+	const char * frag_src = R"(#version 450
+layout (location = 0) in vec4 v_color;
+
+layout (location = 0) out vec4 frag_color;
+
+void main() {
+	frag_color = vec4(1.0, 1.0, 1.0, 0.95);
+}
+)";
+
+	auto vert_shader = create_shader_impl(*this, vert_src, "vert");
+	auto frag_shader = create_shader_impl(*this, frag_src, "frag");
+
+	vk::ShaderModule vert_module{device, vk::ShaderModuleCreateInfo{
+	                                         .flags = vk::ShaderModuleCreateFlags{},
+	                                         .code = vert_shader->code,
+	                                 }};
+	vk::ShaderModule frag_module{device, vk::ShaderModuleCreateInfo{
+	                                         .flags = vk::ShaderModuleCreateFlags{},
+	                                         .code = frag_shader->code,
+	                                 }};
+
+	vk::PipelineShaderStageCreateInfo stages[] = {
+	        vk::PipelineShaderStageCreateInfo{
+	                .flags = vk::PipelineShaderStageCreateFlags{},
+	                .stage = vk::ShaderStageFlagBits::eVertex,
+	                .module = vert_module,
+	                .pName = "main",
+	        },
+	        vk::PipelineShaderStageCreateInfo{
+	                .flags = vk::PipelineShaderStageCreateFlags{},
+	                .stage = vk::ShaderStageFlagBits::eFragment,
+	                .module = frag_module,
+	                .pName = "main",
+	        },
+	};
+
+	// Vertex input: position (vec4) + mvp_index (uint)
+	vk::VertexInputBindingDescription binding_desc{
+	        .binding = 0,
+	        .stride = sizeof(glm::vec4) + sizeof(uint32_t),
+	        .inputRate = vk::VertexInputRate::eVertex,
+	};
+	vk::VertexInputAttributeDescription attr_pos{
+	        .location = 0,
+	        .binding = 0,
+	        .format = vk::Format::eR32G32B32Sfloat,
+	        .offset = 0,
+	};
+	vk::VertexInputAttributeDescription attr_idx{
+	        .location = 1,
+	        .binding = 0,
+	        .format = vk::Format::eR32Uint,
+	        .offset = sizeof(glm::vec4),
+	};
+
+	vk::PipelineVertexInputStateCreateInfo vertex_input{
+	        .flags = vk::PipelineVertexInputStateCreateFlags{},
+	        .vertexBindingDescriptionCount = 1,
+	        .pVertexBindingDescriptions = &binding_desc,
+	        .vertexAttributeDescriptionCount = 2,
+	        .pVertexAttributeDescriptions = &attr_pos,
+	};
+
+	auto pipeline = vk::raii::Pipeline{
+	        device,
+	        vk::GraphicsPipelineCreateInfo{
+	                .flags = vk::PipelineCreateFlags{},
+	                .stageCount = 2,
+	                .pStages = stages,
+	                .pVertexInputState = &vertex_input,
+	                .pInputAssemblyState = &vk::InputAssemblyStateCreateInfo{
+	                                        .flags = vk::PipelineCreateFlags{},
+	                                        .topology = vk::PrimitiveTopology::eTriangleList,
+	                                        .primitiveRestartEnable = VK_FALSE,
+	                                },
+	                .pViewportState = &vk::ViewportStateCreateInfo{
+	                                        .flags = vk::PipelineCreateFlags{},
+	                                        .viewportCount = 1,
+	                                        .pViewports = nullptr,
+	                                        .scissorCount = 1,
+	                                        .pScissors = nullptr,
+	                                },
+	                .pRasterizationState = &vk::RasterizationStateCreateInfo{
+	                                        .depthClampEnable = VK_FALSE,
+	                                        .rasterizerDiscardEnable = VK_FALSE,
+	                                        .polygonMode = vk::PolygonMode::eFill,
+	                                        .cullMode = vk::CullModeFlagBits::eBack,
+	                                        .frontFace = vk::FrontFace::eCounterClockwise,
+	                                        .depthBiasEnable = VK_FALSE,
+	                                        .lineWidth = 1.0f,
+	                                },
+	                .pMultisampleState = &vk::MultisampleStateCreateInfo{
+	                                        .rasterizationSamples = vk::SampleCountFlagBits::e1,
+	                                        .sampleShadingEnable = VK_FALSE,
+	                                },
+	                .pDepthStencilState = &vk::DepthStencilStateCreateInfo{
+	                                        .depthTestEnable = VK_TRUE,
+	                                        .depthWriteEnable = VK_TRUE,
+	                                        .depthCompareOp = vk::CompareOp::eLessOrEqual,
+	                                        .depthBoundsTestEnable = VK_FALSE,
+	                                        .stencilTestEnable = VK_FALSE,
+	                                },
+	                .pColorBlendState = &vk::ColorBlendStateCreateInfo{
+	                                        .logicOpEnable = VK_FALSE,
+	                                        .logicOp = vk::LogicOp::eCopy,
+	                                        .attachmentCount = 1,
+	                                        .pAttachments = &vk::ColorBlendAttachmentState{
+	                                                .blendEnable = VK_TRUE,
+	                                                .srcColorBlendFactor = vk::BlendFactor::eOne,
+	                                                .dstColorBlendFactor = vk::BlendFactor::eOne,
+	                                                .colorBlendOp = vk::BlendOp::eAdd,
+	                                                .srcAlphaBlendFactor = vk::BlendFactor::eOne,
+	                                                .dstAlphaBlendFactor = vk::BlendFactor::eOne,
+	                                                .alphaBlendOp = vk::BlendOp::eAdd,
+	                                                .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG | vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA,
+	                                        },
+	                                },
+	                .pDynamicState = &vk::DynamicStateCreateInfo{
+	                                        .dynamicStateCount = 2,
+	                                        .pDynamicStates = dynamic_states_2d,
+	                                },
+	                .layout = *pl,
+	                .renderPass = vk::RenderPass{},  // inline - doesn't start a render pass
+	                .subpass = 0,
+	                        },
+	};
+
+	// Push descriptor for MVP buffer
+	vk::DescriptorBufferInfo mvp_buffer_info{
+	        (vk::Buffer) * mvp_buffer,
+	        (vk::DeviceSize) 0,
+	        (vk::DeviceSize) mvp_size,
+	};
+	cb.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, pl, 0, vk::WriteDescriptorSet{
+	                                                           .dstSet = nullptr,
+	                                                           .dstBinding = 0,
+	                                                           .dstArrayElement = 0,
+	                                                           .descriptorCount = static_cast<uint32_t>(count),
+	                                                           .descriptorType = vk::DescriptorType::eUniformBuffer,
+	                                                           .pBufferInfo = &mvp_buffer_info,
+	                                                   });
+
+	cb.bindPipeline(vk::PipelineBindPoint::eGraphics, *pipeline);
+	cb.bindVertexBuffers(0, (vk::Buffer) mvp_buffer, (vk::DeviceSize) 0);
+	cb.bindIndexBuffer(nullptr, 0, vk::IndexType::eUint32);  // no index buffer needed with vertex-only approach
+
+	// Use 1 instance to draw all vertices with their per-instance MVP index
+	cb.draw(24, 1, 0, 0);
+}

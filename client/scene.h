@@ -193,6 +193,18 @@ protected:
 	        XrColor4f clear_color,
 	        bool render_debug_draws = false);
 
+	void render_world(
+	        XrCompositionLayerFlags flags,
+	        XrSpace space,
+	        std::span<XrView> views,
+	        uint32_t width,
+	        uint32_t height,
+	        bool keep_depth_buffer,
+	        uint32_t layer_mask,
+	        XrColor4f clear_color,
+	        bool render_debug_draws,
+	        std::function<void(vk::CommandBuffer, uint32_t)> cutout_cb);
+
 	void set_color_scale_bias(XrColor4f scale, XrColor4f bias);
 	void set_depth_test(bool write, XrCompareOpFB op);
 	void set_layer_settings(XrCompositionLayerSettingsFlagsFB flags);

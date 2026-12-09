@@ -981,10 +981,19 @@ void settings_mixed_reality(const settings_context & ctx)
 		if (not pose)
 			return false;
 
-		// keep the box upright, only follow the controller yaw
-		glm::vec3 forward = pose->second * glm::vec3(0, 0, -1);
-		box.position = pose->first;
-		box.orientation = glm::angleAxis(std::atan2(-forward.x, -forward.z), glm::vec3(0, 1, 0));
+		// Place box center 0.6 m in front of the controller along the aim direction,
+		// so the box surrounds the object the user is pointing at rather than centered
+		// on their hand.  The box stays upright (aligned to world Y) with yaw from aim.
+		static constexpr float offset = 0.6f;
+		glm::vec3 forward = glm::vec3(pose->second * glm::vec3(0, 0, -1));
+		forward = glm::normalize(forward);
+
+		box.position = pose->first + forward * offset;
+
+		glm::vec3 horiz = glm::normalize(glm::vec3(forward.x, 0.f, forward.z));
+		if (glm::length(horiz) > 1e-6)
+			box.orientation = glm::angleAxis(std::atan2(horiz.x, horiz.z), glm::vec3(0, 1, 0));
+
 		return true;
 	};
 
@@ -1014,7 +1023,7 @@ void settings_mixed_reality(const settings_context & ctx)
 	cutouts.push_back({
 	        .id = "##cutout_add",
 	        .label = _C("setting name", "New box"),
-	        .description = _("Add a box at the position of the right controller."),
+	        .description = _("Add a box centred on what the right controller is pointing at."),
 	        .ui = ui_kind::button,
 	        .button_label = _C("button label to add a cutout box", "Add"),
 	        .on_click = [&config, &mr, place_at_controller] {

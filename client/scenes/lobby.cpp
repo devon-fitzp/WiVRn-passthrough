@@ -1092,6 +1092,30 @@ void scenes::lobby::render(const XrFrameState & frame_state)
 
 	renderer::animate(world, frame_state.predictedDisplayPeriod * 1.0e-9);
 
+	// Determine the stage-to-world transform from the world-space controller location.
+	glm::mat4 stage_to_world{};
+	if (current_tab == tab::mixed_reality)
+	{
+		if (auto stage = application::locate_controller(application::space(xr::spaces::world), world_space, frame_state.predictedDisplayTime))
+			stage_to_world = glm::translate(glm::mat4(1), stage->first) * glm::mat4_cast(stage->second);
+	}
+
+	// Build cutout MVPs for the filled-box render pass.
+	// These render inline within the ray pass, as the first layer: they write depth and use
+	// blending so the real room (passthrough) shows through. The ray geometry renders on top.
+	std::vector<glm::mat4> cutout_mvps;
+	if (current_tab == tab::mixed_reality && stage_to_world != glm::mat4(1))
+	{
+		auto & config = application::get_config();
+		for (const auto & cutout: config.mixed_reality_params.cutouts)
+		{
+			glm::mat4 box = glm::translate(glm::mat4(1), glm::vec3(cutout.position[0], cutout.position[1], cutout.position[2])) *
+			                glm::mat4(glm::quat(cutout.orientation[0], cutout.orientation[1], cutout.orientation[2], cutout.orientation[3])) *
+			                glm::scale(glm::vec3(cutout.half_size[0], cutout.half_size[1], cutout.half_size[2]) * 2.0f);
+			cutout_mvps.push_back(stage_to_world * box);
+		}
+	}
+
 	world.get<components::node>(lobby_entity).visible = not application::get_config().passthrough_enabled;
 
 	render_start(application::get_config().passthrough_enabled, frame_state.predictedDisplayTime);
@@ -1130,7 +1154,11 @@ void scenes::lobby::render(const XrFrameState & frame_state)
 	        height,
 	        composition_layer_depth_test_supported,
 	        composition_layer_depth_test_supported ? layer_rays : layer_rays | layer_controllers,
-	        {0, 0, 0, 0});
+	        {0, 0, 0, 0},
+	        false,
+	        [&, this](vk::CommandBuffer, uint32_t) {
+		        renderer->render_cutout_pass(stage_to_world);
+	        });
 
 	if (composition_layer_depth_test_supported)
 		set_depth_test(true, XR_COMPARE_OP_LESS_OR_EQUAL_FB);

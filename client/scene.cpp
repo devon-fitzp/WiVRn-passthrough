@@ -27,6 +27,7 @@
 #include "utils/ranges.h"
 #include <cstring>
 #include <entt/core/fwd.hpp>
+#include <functional>
 #include <magic_enum.hpp>
 #include <spdlog/spdlog.h>
 #include <vulkan/vulkan_raii.hpp>
@@ -158,6 +159,21 @@ void scene::render_world(
         XrColor4f clear_color,
         bool render_debug_draws)
 {
+	render_world(flags, space, views, width, height, keep_depth_buffer, layer_mask, clear_color, render_debug_draws, nullptr);
+}
+
+void scene::render_world(
+        XrCompositionLayerFlags flags,
+        XrSpace space,
+        std::span<XrView> views,
+        uint32_t width,
+        uint32_t height,
+        bool keep_depth_buffer,
+        uint32_t layer_mask,
+        XrColor4f clear_color,
+        bool render_debug_draws,
+        std::function<void(vk::CommandBuffer cb, uint32_t layer_mask)> cutout_cb)
+{
 	assert(views.size() <= layer::max_views);
 	beman::inplace_vector::inplace_vector<scene_renderer::frame_info, layer::max_views> frames;
 	beman::inplace_vector::inplace_vector<XrCompositionLayerProjectionView, layer::max_views> composition_layer_color;
@@ -241,6 +257,11 @@ void scene::render_world(
 	        depth_image,
 	        frames,
 	        render_debug_draws);
+
+	if (cutout_cb)
+	{
+		cutout_cb(renderer->current_frame().cb, layer_mask);
+	}
 
 	add_projection_layer(
 	        XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
